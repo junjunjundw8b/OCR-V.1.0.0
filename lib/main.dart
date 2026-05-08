@@ -2,12 +2,11 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:provider/provider.dart';
 import 'services/ocr_service.dart';
+import 'services/measurement_model.dart';
 import 'screens/camera_screen.dart';
 
 void main() async {
   WidgetsFlutterBinding.ensureInitialized();
-
-  // 가로모드 고정 (카메라 안정성)
   await SystemChrome.setPreferredOrientations([
     DeviceOrientation.portraitUp,
   ]);
@@ -16,6 +15,7 @@ void main() async {
     MultiProvider(
       providers: [
         ChangeNotifierProvider(create: (_) => OcrService()),
+        ChangeNotifierProvider(create: (_) => MeasurementModel()),
       ],
       child: const OcrApp(),
     ),

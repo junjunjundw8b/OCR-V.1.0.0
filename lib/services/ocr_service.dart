@@ -1,7 +1,7 @@
 import 'dart:typed_data';
-import 'dart:math';
 import 'package:flutter/material.dart';
-import 'package:tflite_flutter/tflite_flutter.dart';
+import 'package:google_mlkit_text_recognition/google_mlkit_text_recognition.dart';
+import 'package:camera/camera.dart';
 import 'package:image/image.dart' as img;
 
 class OcrResult {
@@ -16,103 +16,71 @@ class OcrResult {
   });
 }
 
-/// - 모델: keras_ocr_float16.tflite  (_ctc 없는 버전 → Flex op 불필요)
-/// - 입력: RGB 3채널, 200x31 (WxH), ImageNet 정규화
-/// - 출력: [1, timesteps, num_classes] → Dart에서 CTC Greedy 디코딩
 class OcrService extends ChangeNotifier {
-  Interpreter? _interpreter;
+  final TextRecognizer _recognizer = TextRecognizer(
+    script: TextRecognitionScript.latin,
+  );
+
   bool _isModelLoaded = false;
   bool _isProcessing = false;
   OcrResult? _lastResult;
-  String _statusMessage = '모델 로딩 중...';
+  String _statusMessage = '준비 중...';
 
   bool get isModelLoaded => _isModelLoaded;
   bool get isProcessing => _isProcessing;
   OcrResult? get lastResult => _lastResult;
   String get statusMessage => _statusMessage;
 
-  static const int modelInputW = 200;
-  static const int modelInputH = 31;
-  static const int modelInputC = 3;
-
-  static const String _charset =
-      ' !"#\$%&\'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ'
-      '[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~';
-
   Future<void> loadModel() async {
-    try {
-      _statusMessage = '모델 로딩 중...';
-      notifyListeners();
-
-      final options = InterpreterOptions()..threads = 2;
-      _interpreter = await Interpreter.fromAsset(
-        'assets/models/keras_ocr_float16.tflite', // ← 파일명 변경
-        options: options,
-      );
-
-      _isModelLoaded = true;
-      _statusMessage = '준비 완료';
-    } catch (e, stackTrace) {
-      _statusMessage = '추론 오류: $e';
-      debugPrint('=== 추론 오류 상세 ===');
-      debugPrint('error: $e');
-      debugPrint('stack: $stackTrace');
-      // 모델 입출력 shape 확인
-      debugPrint('input shape: ${_interpreter!.getInputTensor(0).shape}');
-      debugPrint('output shape: ${_interpreter!.getOutputTensor(0).shape}');
-      return null;
-    }
+    _isModelLoaded = true;
+    _statusMessage = '준비 완료';
     notifyListeners();
   }
 
-  Future<OcrResult?> recognize(img.Image roiImage) async {
-    if (!_isModelLoaded || _interpreter == null) return null;
+  Future<OcrResult?> recognizeFromCamera({
+    required CameraImage cameraImage,
+    required Rect roiRect,
+    required int sensorOrientation,
+    required Size screenSize,
+  }) async {
     if (_isProcessing) return _lastResult;
-
     _isProcessing = true;
 
     try {
-      // ── 수정: Float32List → [1][H][W][C] 중첩 List로 변환 ──
-      final flat = _preprocess(roiImage);
-      final input = List.generate(1, (_) =>
-          List.generate(modelInputH, (y) =>
-              List.generate(modelInputW, (x) =>
-                  List.generate(modelInputC, (c) =>
-                  flat[y * modelInputW * modelInputC + x * modelInputC + c]
-                  )
-              )
-          )
-      );
+      final full = _yuv420toImage(cameraImage);
+      if (full == null) return null;
 
-      final outputShape = _interpreter!.getOutputTensor(0).shape;
-      final outputBuffer = List.generate(
-        outputShape[0],
-            (_) => List.generate(
-          outputShape[1],
-              (_) => List<double>.filled(outputShape[2], 0.0),
-        ),
-      );
+      final rotated = _applyRotation(full, sensorOrientation);
+      final cropped = _cropRoi(rotated, roiRect, screenSize);
+      if (cropped == null) return null;
 
-      _interpreter!.run(input, outputBuffer); // ← input으로 교체
+      debugPrint('크롭 크기: ${cropped.width}x${cropped.height}');
 
-      final decoded = _ctcGreedyDecode(outputBuffer[0]);
-      final confidence = _calcConfidence(outputBuffer[0]);
+      final inputImage = _imageToInputImage(cropped);
+      if (inputImage == null) return null;
 
-      final result = OcrResult(
-        text: decoded,
-        confidence: confidence,
-        timestamp: DateTime.now(),
-      );
+      final recognizedText = await _recognizer.processImage(inputImage);
 
-      _lastResult = result;
-      _statusMessage = decoded.isEmpty ? '인식 실패' : '인식: $decoded';
-      return result;
-    } catch (e, stackTrace) {
+      debugPrint('=== ML Kit 인식 결과 ===');
+      debugPrint('전체: ${recognizedText.text}');
+
+      final extracted = _extractNumbers(recognizedText.text);
+
+      if (extracted.isNotEmpty) {
+        _lastResult = OcrResult(
+          text: extracted,
+          confidence: 0.9,
+          timestamp: DateTime.now(),
+        );
+        _statusMessage = '인식: $extracted';
+      } else {
+        _statusMessage =
+            _lastResult != null ? '유지 중: ${_lastResult!.text}' : '인식 대기 중...';
+      }
+      return _lastResult;
+    } catch (e) {
       _statusMessage = '추론 오류: $e';
-      debugPrint('추론 오류: $e');
-      debugPrint('input shape: ${_interpreter!.getInputTensor(0).shape}');
-      debugPrint('output shape: ${_interpreter!.getOutputTensor(0).shape}');
-      debugPrint('$stackTrace');
+      debugPrint('OCR 오류: $e');
       return null;
     } finally {
       _isProcessing = false;
@@ -120,71 +88,185 @@ class OcrService extends ChangeNotifier {
     }
   }
 
-  Float32List _preprocess(img.Image src) {
-    final resized = img.copyResize(
-      src,
-      width: modelInputW,
-      height: modelInputH,
-      interpolation: img.Interpolation.linear,
-    );
+  // YUV420 → img.Image
+  img.Image? _yuv420toImage(CameraImage image) {
+    try {
+      final yPlane = image.planes[0];
+      final uPlane = image.planes[1];
+      final vPlane = image.planes[2];
+      final width = image.width;
+      final height = image.height;
+      final result = img.Image(width: width, height: height);
+      final uvPixelStride = uPlane.bytesPerPixel ?? 2;
 
-    const mean = [0.485, 0.456, 0.406];
-    const std  = [0.229, 0.224, 0.225];
-
-    final buffer = Float32List(1 * modelInputH * modelInputW * modelInputC);
-    int idx = 0;
-
-    for (int y = 0; y < modelInputH; y++) {
-      for (int x = 0; x < modelInputW; x++) {
-        final pixel = resized.getPixel(x, y);
-        buffer[idx++] = (pixel.r / 255.0 - mean[0]) / std[0];
-        buffer[idx++] = (pixel.g / 255.0 - mean[1]) / std[1];
-        buffer[idx++] = (pixel.b / 255.0 - mean[2]) / std[2];
+      for (int y = 0; y < height; y++) {
+        for (int x = 0; x < width; x++) {
+          final uvIdx =
+              (y ~/ 2) * uPlane.bytesPerRow + (x ~/ 2) * uvPixelStride;
+          final Y = yPlane.bytes[y * yPlane.bytesPerRow + x];
+          final U = uPlane.bytes[uvIdx];
+          final V = vPlane.bytes[uvIdx];
+          final r = (Y + 1.402 * (V - 128)).round().clamp(0, 255);
+          final g = (Y - 0.344136 * (U - 128) - 0.714136 * (V - 128))
+              .round()
+              .clamp(0, 255);
+          final b = (Y + 1.772 * (U - 128)).round().clamp(0, 255);
+          result.setPixelRgb(x, y, r, g, b);
+        }
       }
+      return result;
+    } catch (e) {
+      debugPrint('YUV 변환 오류: $e');
+      return null;
     }
-    return buffer;
   }
 
-  // blank = 마지막 인덱스, 직전과 같은 문자는 무시 (CTC 규칙)
-  String _ctcGreedyDecode(List<List<double>> logits) {
-    final blankIdx = logits.first.length - 1;
-    final sb = StringBuffer();
-    int prev = -1;
+  img.Image _applyRotation(img.Image src, int sensorOrientation) {
+    return src;
+  }
 
-    for (final frame in logits) {
-      int best = 0;
-      double bestVal = frame[0];
-      for (int i = 1; i < frame.length; i++) {
-        if (frame[i] > bestVal) {
-          bestVal = frame[i];
-          best = i;
+  img.Image? _cropRoi(img.Image src, Rect roiRect, Size screenSize) {
+    try {
+      final double camW = src.width.toDouble();
+      final double camH = src.height.toDouble();
+      final double scrW = screenSize.width;
+      final double scrH = screenSize.height;
+
+      final double camAspect = camH / camW;
+      final double scrAspect = scrW / scrH;
+
+      double visibleRatioX, visibleRatioY;
+      double offsetRatioX, offsetRatioY;
+
+      if (camAspect > scrAspect) {
+        visibleRatioY = 1.0;
+        visibleRatioX = scrAspect / camAspect;
+        offsetRatioX = (1.0 - visibleRatioX) / 2;
+        offsetRatioY = 0.0;
+      } else {
+        visibleRatioX = 1.0;
+        visibleRatioY = camAspect / scrAspect;
+        offsetRatioY = (1.0 - visibleRatioY) / 2;
+        offsetRatioX = 0.0;
+      }
+
+      final double rL = roiRect.left / scrW;
+      final double rT = roiRect.top / scrH;
+      final double rR = roiRect.right / scrW;
+      final double rB = roiRect.bottom / scrH;
+
+      final double camRatioX1 = offsetRatioY + rT * visibleRatioY;
+      final double camRatioX2 = offsetRatioY + rB * visibleRatioY;
+      final double camRatioY1 = 1.0 - (offsetRatioX + rR * visibleRatioX);
+      final double camRatioY2 = 1.0 - (offsetRatioX + rL * visibleRatioX);
+
+      final int x = (camRatioX1 * camW).round().clamp(0, src.width - 1);
+      final int y = (camRatioY1 * camH).round().clamp(0, src.height - 1);
+      final int w =
+          ((camRatioX2 - camRatioX1) * camW).round().clamp(1, src.width - x);
+      final int h =
+          ((camRatioY2 - camRatioY1) * camH).round().clamp(1, src.height - y);
+
+      final cropped = img.copyCrop(src, x: x, y: y, width: w, height: h);
+      return img.copyRotate(cropped, angle: 90);
+    } catch (e) {
+      debugPrint('크롭 오류: $e');
+      return null;
+    }
+  }
+
+  InputImage? _imageToInputImage(img.Image image) {
+    try {
+      final int width = image.width;
+      final int height = image.height;
+      final int uvW = width ~/ 2;
+      final int uvH = height ~/ 2;
+
+      final nv21 = Uint8List(width * height + uvW * uvH * 2);
+      int idx = 0;
+
+      for (int y = 0; y < height; y++) {
+        for (int x = 0; x < width; x++) {
+          final p = image.getPixel(x, y);
+          final r = p.r.toInt();
+          final g = p.g.toInt();
+          final b = p.b.toInt();
+          final yVal = ((66 * r + 129 * g + 25 * b + 128) >> 8) + 16;
+          nv21[idx] = yVal.clamp(0, 255);
+          idx++;
         }
       }
 
-      if (best != blankIdx && best != prev) {
-        final charIdx = best - 1; // 1-based → 0-based
-        if (charIdx >= 0 && charIdx < _charset.length) {
-          sb.write(_charset[charIdx]);
+      for (int y = 0; y < uvH; y++) {
+        for (int x = 0; x < uvW; x++) {
+          final p = image.getPixel(x * 2, y * 2);
+          final r = p.r.toInt();
+          final g = p.g.toInt();
+          final b = p.b.toInt();
+          final vVal = ((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128;
+          final uVal = ((112 * r - 94 * g - 18 * b + 128) >> 8) + 128;
+          nv21[idx] = vVal.clamp(0, 255);
+          idx++;
+          nv21[idx] = uVal.clamp(0, 255);
+          idx++;
         }
       }
-      prev = best;
-    }
 
-    return sb.toString().trim();
+      return InputImage.fromBytes(
+        bytes: nv21,
+        metadata: InputImageMetadata(
+          size: Size(width.toDouble(), height.toDouble()),
+          rotation: InputImageRotation.rotation0deg,
+          format: InputImageFormat.nv21,
+          bytesPerRow: width,
+        ),
+      );
+    } catch (e) {
+      debugPrint('InputImage 변환 오류: $e');
+      return null;
+    }
   }
 
-  double _calcConfidence(List<List<double>> logits) {
-    if (logits.isEmpty) return 0.0;
-    double sum = 0;
-    for (final frame in logits) {
-      sum += frame.reduce(max);
+  String _extractNumbers(String raw) {
+    if (raw.isEmpty) return '';
+
+    final text = raw
+        .replaceAll('O', '0')
+        .replaceAll('o', '0')
+        .replaceAll('I', '1')
+        .replaceAll('l', '1')
+        .replaceAll(',', '.')
+        .replaceAll(RegExp(r'\s+'), '');
+
+    for (final match in RegExp(r'\d{2}\.\d').allMatches(text)) {
+      final candidate = match.group(0)!;
+      final value = double.tryParse(candidate);
+      if (_isPlausibleTemperature(value)) {
+        return double.parse(candidate).toStringAsFixed(1);
+      }
     }
-    return (sum / logits.length).clamp(0.0, 1.0);
+
+    for (final match in RegExp(r'\d{3}').allMatches(text)) {
+      final digits = match.group(0)!;
+      final candidate = '${digits.substring(0, 2)}.${digits[2]}';
+      final value = double.tryParse(candidate);
+      if (_isPlausibleTemperature(value)) {
+        return value!.toStringAsFixed(1);
+      }
+    }
+
+    return '';
   }
+
+  bool _isPlausibleTemperature(double? value) {
+    return value != null && value >= 28.0 && value <= 45.0;
+  }
+
+  Future<OcrResult?> recognize(img.Image roiImage) async => null;
 
   @override
   void dispose() {
-    _interpreter?.close();
+    _recognizer.close();
     super.dispose();
   }
 }

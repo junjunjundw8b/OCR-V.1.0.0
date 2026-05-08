@@ -2,10 +2,6 @@ import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 import '../services/roi_model.dart';
 
-/// 카메라 프리뷰 위에 오버레이되는 ROI 박스
-/// - 중앙 드래그: 이동
-/// - 우하단 핸들 드래그: 리사이즈
-/// - isEditing == true 일 때만 조작 가능
 class RoiOverlay extends StatelessWidget {
   const RoiOverlay({super.key});
 
@@ -16,38 +12,43 @@ class RoiOverlay extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return LayoutBuilder(builder: (context, constraints) {
-      final screenSize = Size(constraints.maxWidth, constraints.maxHeight);
+      final dpr = View.of(context).devicePixelRatio;
+      final screenSize = Size(
+        constraints.maxWidth * dpr,
+        constraints.maxHeight * dpr,
+      );
 
       return Consumer<RoiModel>(builder: (context, roi, _) {
         final rect = roi.toRect(screenSize);
+        final displayRect = Rect.fromLTWH(
+          rect.left / dpr,
+          rect.top / dpr,
+          rect.width / dpr,
+          rect.height / dpr,
+        );
 
         return Stack(
           children: [
-            // ── 반투명 마스크 (ROI 밖을 어둡게) ──────────────────
-            _buildMask(rect, screenSize),
-
-            // ── ROI 박스 테두리 ───────────────────────────────────
+            _buildMask(
+                displayRect, Size(constraints.maxWidth, constraints.maxHeight)),
             Positioned(
-              left: rect.left,
-              top: rect.top,
-              width: rect.width,
-              height: rect.height,
-              child: _RoiBox(roi: roi, screenSize: screenSize, rect: rect),
+              left: displayRect.left,
+              top: displayRect.top,
+              width: displayRect.width,
+              height: displayRect.height,
+              child:
+                  _RoiBox(roi: roi, screenSize: screenSize, rect: displayRect),
             ),
-
-            // ── 리사이즈 핸들 (우하단) ───────────────────────────
             if (roi.isEditing)
               Positioned(
-                left: rect.right - _handleSize / 2,
-                top: rect.bottom - _handleSize / 2,
+                left: displayRect.right - _handleSize / 2,
+                top: displayRect.bottom - _handleSize / 2,
                 child: _ResizeHandle(roi: roi, screenSize: screenSize),
               ),
-
-            // ── 편집 힌트 레이블 ─────────────────────────────────
             if (roi.isEditing)
               Positioned(
-                left: rect.left,
-                top: rect.top - 26,
+                left: displayRect.left,
+                top: displayRect.top - 26,
                 child: Container(
                   padding:
                       const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
@@ -79,7 +80,6 @@ class RoiOverlay extends StatelessWidget {
   }
 }
 
-// ── ROI 박스 (드래그 이동) ─────────────────────────────────────
 class _RoiBox extends StatelessWidget {
   final RoiModel roi;
   final Size screenSize;
@@ -95,7 +95,8 @@ class _RoiBox extends StatelessWidget {
   Widget build(BuildContext context) {
     return GestureDetector(
       onPanUpdate: roi.isEditing
-          ? (details) => roi.move(details.delta.dx, details.delta.dy, screenSize)
+          ? (details) =>
+              roi.move(details.delta.dx, details.delta.dy, screenSize)
           : null,
       child: Container(
         decoration: BoxDecoration(
@@ -109,7 +110,6 @@ class _RoiBox extends StatelessWidget {
         ),
         child: Stack(
           children: [
-            // 코너 마커 4개
             ..._corners(roi.isEditing),
           ],
         ),
@@ -138,12 +138,10 @@ class _RoiBox extends StatelessWidget {
       corner(Alignment.topLeft),
       corner(Alignment.topRight),
       corner(Alignment.bottomLeft),
-      // 우하단은 리사이즈 핸들이 대신함
     ];
   }
 }
 
-// ── 리사이즈 핸들 ─────────────────────────────────────────────
 class _ResizeHandle extends StatelessWidget {
   final RoiModel roi;
   final Size screenSize;
@@ -175,7 +173,6 @@ class _ResizeHandle extends StatelessWidget {
   }
 }
 
-// ── 마스크 페인터 (ROI 외부 어둡게) ──────────────────────────
 class _MaskPainter extends CustomPainter {
   final Rect roi;
   _MaskPainter(this.roi);
@@ -183,8 +180,6 @@ class _MaskPainter extends CustomPainter {
   @override
   void paint(Canvas canvas, Size size) {
     final paint = Paint()..color = Colors.black.withOpacity(0.45);
-
-    // 전체 화면 - ROI 영역 = 4개 사각형
     canvas.drawRect(Rect.fromLTWH(0, 0, size.width, roi.top), paint);
     canvas.drawRect(
         Rect.fromLTWH(0, roi.bottom, size.width, size.height - roi.bottom),

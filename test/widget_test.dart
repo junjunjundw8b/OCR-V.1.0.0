@@ -1,30 +1,61 @@
-// This is a basic Flutter widget test.
-//
-// To perform an interaction with a widget in your test, use the WidgetTester
-// utility in the flutter_test package. For example, you can send tap and scroll
-// gestures. You can also use WidgetTester to find child widgets in the widget
-// tree, read text, and verify that the values of widget properties are correct.
-
-import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
-
-import 'package:monitoring_ocr/main.dart';
+import 'package:monitoring_ocr/services/measurement_model.dart';
 
 void main() {
-  testWidgets('Counter increments smoke test', (WidgetTester tester) async {
-    // Build our app and trigger a frame.
-    await tester.pumpWidget(const MyApp());
+  group('TemperatureStabilizer', () {
+    test('accepts one-decimal readings from 28.0 to 45.0', () {
+      final stabilizer = TemperatureStabilizer();
 
-    // Verify that our counter starts at 0.
-    expect(find.text('0'), findsOneWidget);
-    expect(find.text('1'), findsNothing);
+      expect(stabilizer.update('28.0'), 28.0);
+      expect(stabilizer.format(stabilizer.current!), '28.0');
 
-    // Tap the '+' icon and trigger a frame.
-    await tester.tap(find.byIcon(Icons.add));
-    await tester.pump();
+      stabilizer.reset();
+      expect(stabilizer.update('34.7'), 34.7);
+      expect(stabilizer.format(stabilizer.current!), '34.7');
 
-    // Verify that our counter has incremented.
-    expect(find.text('0'), findsNothing);
-    expect(find.text('1'), findsOneWidget);
+      stabilizer.reset();
+      expect(stabilizer.update('45.0'), 45.0);
+      expect(stabilizer.format(stabilizer.current!), '45.0');
+    });
+
+    test('rejects values outside 28.0 to 45.0', () {
+      final stabilizer = TemperatureStabilizer();
+
+      expect(stabilizer.update('27.9'), isNull);
+      expect(stabilizer.update('45.1'), isNull);
+    });
+
+    test('keeps the previous value when OCR disappears', () {
+      final stabilizer = TemperatureStabilizer();
+
+      stabilizer.update('34.7');
+
+      expect(stabilizer.update(null), 34.7);
+      expect(stabilizer.update(''), 34.7);
+    });
+
+    test('repairs a missing decimal point', () {
+      final stabilizer = TemperatureStabilizer();
+
+      expect(stabilizer.update('347'), 34.7);
+      expect(stabilizer.update('34 7'), 34.7);
+    });
+
+    test('repairs a missing tens digit from the previous value', () {
+      final stabilizer = TemperatureStabilizer();
+
+      stabilizer.update('34.7');
+
+      expect(stabilizer.update('4.7'), 34.7);
+    });
+
+    test('rejects a one-off jump but accepts a repeated new value', () {
+      final stabilizer = TemperatureStabilizer();
+
+      stabilizer.update('34.7');
+
+      expect(stabilizer.update('36.2'), 34.7);
+      expect(stabilizer.update('36.2'), 36.2);
+    });
   });
 }

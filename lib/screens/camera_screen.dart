@@ -4,9 +4,12 @@ import 'package:camera/camera.dart';
 import 'package:provider/provider.dart';
 import '../services/ocr_service.dart';
 import '../services/roi_model.dart';
-import '../services/camera_processor.dart';
 import '../widgets/roi_overlay.dart';
 import '../widgets/result_display.dart';
+import '../services/measurement_model.dart';
+import '../services/saved_record.dart';
+import '../services/record_storage.dart';
+import 'records_screen.dart';
 
 class CameraScreen extends StatefulWidget {
   const CameraScreen({super.key});
@@ -24,7 +27,6 @@ class _CameraScreenState extends State<CameraScreen>
   bool _isPaused = false;
   int _currentCameraIndex = 0;
 
-  // OCR 처리 주기 (밀리초)
   static const int _ocrIntervalMs = 1000;
   DateTime _lastOcrTime = DateTime.fromMillisecondsSinceEpoch(0);
 
@@ -38,7 +40,6 @@ class _CameraScreenState extends State<CameraScreen>
     _initCamera();
   }
 
-  // ── 카메라 초기화 ────────────────────────────────────────────
   Future<void> _initCamera() async {
     try {
       _cameras = await availableCameras();
@@ -55,7 +56,7 @@ class _CameraScreenState extends State<CameraScreen>
   Future<void> _startCamera(CameraDescription camera) async {
     final controller = CameraController(
       camera,
-      ResolutionPreset.high,       // 720p – 성능과 화질 균형
+      ResolutionPreset.high,
       enableAudio: false,
       imageFormatGroup: ImageFormatGroup.yuv420,
     );
@@ -69,60 +70,55 @@ class _CameraScreenState extends State<CameraScreen>
         _isCameraInitialized = true;
       });
 
-      // 모델 로드 (처음 한 번)
       final ocr = context.read<OcrService>();
       if (!ocr.isModelLoaded) {
         await ocr.loadModel();
       }
 
-      // 이미지 스트림 시작
       await _startStream();
     } catch (e) {
       _showError('카메라 시작 실패: $e');
     }
   }
 
-  // ── 이미지 스트림 ────────────────────────────────────────────
   Future<void> _startStream() async {
     if (_controller == null || _isStreaming) return;
     _isStreaming = true;
+
+    final sensorOrientation = _cameras[_currentCameraIndex].sensorOrientation;
 
     await _controller!.startImageStream((CameraImage image) async {
       if (_isPaused) return;
 
       final now = DateTime.now();
-      final elapsed = now.difference(_lastOcrTime).inMilliseconds;
-      if (elapsed < _ocrIntervalMs) return; // 주기 제한
+      if (now.difference(_lastOcrTime).inMilliseconds < _ocrIntervalMs) return;
       _lastOcrTime = now;
 
       final ocrService = context.read<OcrService>();
       if (ocrService.isProcessing) return;
 
-      // 프레임 변환
-      final frame = CameraProcessor.convert(image);
-      if (frame == null) return;
-
-      // ROI 크롭
       final screenSize = _getScreenSize();
-      final cameraSize = Size(
-        image.width.toDouble(),
-        image.height.toDouble(),
-      );
-      final roiRect = _roiModel.toCameraRect(cameraSize, screenSize);
-      final cropped = CameraProcessor.cropRoi(frame, roiRect);
-      if (cropped == null) return;
+      final roiRect = _roiModel.toRect(screenSize);
 
-      // OCR 추론
-      await ocrService.recognize(cropped);
+      await ocrService.recognizeFromCamera(
+        cameraImage: image,
+        roiRect: roiRect,
+        sensorOrientation: sensorOrientation,
+        screenSize: screenSize,
+      );
     });
   }
 
   Size _getScreenSize() {
-    final size = MediaQuery.of(context).size;
-    return size;
+    final view = View.of(context);
+    final logicalSize = MediaQuery.of(context).size;
+    final dpr = view.devicePixelRatio;
+    return Size(
+      logicalSize.width * dpr,
+      logicalSize.height * dpr,
+    );
   }
 
-  // ── 카메라 전/후면 전환 ──────────────────────────────────────
   Future<void> _switchCamera() async {
     if (_cameras.length < 2) return;
     await _controller?.stopImageStream();
@@ -135,15 +131,13 @@ class _CameraScreenState extends State<CameraScreen>
     await _startCamera(_cameras[_currentCameraIndex]);
   }
 
-  // ── 일시정지 / 재개 ──────────────────────────────────────────
   void _togglePause() {
     setState(() => _isPaused = !_isPaused);
   }
 
   void _showError(String msg) {
     if (!mounted) return;
-    ScaffoldMessenger.of(context)
-        .showSnackBar(SnackBar(content: Text(msg)));
+    ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(msg)));
   }
 
   @override
@@ -158,6 +152,254 @@ class _CameraScreenState extends State<CameraScreen>
     }
   }
 
+  void _showResultSheet(BuildContext context, MeasurementModel m) {
+    showModalBottomSheet(
+      context: context,
+      backgroundColor: const Color(0xFF1A1A2E),
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
+      ),
+      isScrollControlled: true,
+      builder: (_) => DraggableScrollableSheet(
+        expand: false,
+        initialChildSize: 0.6,
+        maxChildSize: 0.9,
+        minChildSize: 0.3,
+        builder: (_, scrollController) => Column(
+          children: [
+            Container(
+              margin: const EdgeInsets.only(top: 12, bottom: 8),
+              width: 40,
+              height: 4,
+              decoration: BoxDecoration(
+                color: Colors.white24,
+                borderRadius: BorderRadius.circular(2),
+              ),
+            ),
+            Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 8),
+              child: Row(
+                children: [
+                  const Icon(Icons.thermostat,
+                      color: Color(0xFF00E5FF), size: 20),
+                  const SizedBox(width: 8),
+                  const Expanded(
+                    child: Text(
+                      '측정 기록을 저장하시겠습니까?',
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        color: Colors.white,
+                        fontSize: 18,
+                        fontWeight: FontWeight.bold,
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  Text(
+                    '총 ${m.entries.length}건',
+                    style: const TextStyle(
+                      color: Colors.white54,
+                      fontSize: 14,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            const Divider(color: Colors.white12),
+            Expanded(
+              child: m.entries.isEmpty
+                  ? const Center(
+                      child: Text(
+                        '기록된 데이터가 없습니다.',
+                        style: TextStyle(color: Colors.white38),
+                      ),
+                    )
+                  : ListView.builder(
+                      controller: scrollController,
+                      itemCount: m.entries.length,
+                      itemBuilder: (_, i) {
+                        final e = m.entries[i];
+                        return ListTile(
+                          leading: Container(
+                            width: 36,
+                            height: 36,
+                            decoration: BoxDecoration(
+                              color: const Color(0xFF00E5FF).withOpacity(0.1),
+                              shape: BoxShape.circle,
+                              border: Border.all(
+                                color: const Color(0xFF00E5FF).withOpacity(0.3),
+                              ),
+                            ),
+                            child: Center(
+                              child: Text(
+                                '${i + 1}',
+                                style: const TextStyle(
+                                  color: Color(0xFF00E5FF),
+                                  fontSize: 12,
+                                  fontWeight: FontWeight.bold,
+                                ),
+                              ),
+                            ),
+                          ),
+                          title: Text(
+                            '${e.temperature}°C',
+                            style: const TextStyle(
+                              color: Colors.white,
+                              fontSize: 22,
+                              fontWeight: FontWeight.bold,
+                            ),
+                          ),
+                          subtitle: Text(
+                            e.timeString,
+                            style: const TextStyle(
+                              color: Colors.white54,
+                              fontSize: 13,
+                            ),
+                          ),
+                        );
+                      },
+                    ),
+            ),
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 8, 16, 16),
+              child: Row(
+                children: [
+                  Expanded(
+                    child: OutlinedButton(
+                      style: OutlinedButton.styleFrom(
+                        foregroundColor: Colors.white54,
+                        side: const BorderSide(color: Colors.white24),
+                        padding: const EdgeInsets.symmetric(vertical: 14),
+                        shape: RoundedRectangleBorder(
+                          borderRadius: BorderRadius.circular(12),
+                        ),
+                      ),
+                      onPressed: () {
+                        Navigator.pop(context);
+                        m.reset();
+                      },
+                      child: const Text('아니요', style: TextStyle(fontSize: 16)),
+                    ),
+                  ),
+                  const SizedBox(width: 12),
+                  Expanded(
+                    flex: 2,
+                    child: ElevatedButton(
+                      style: ElevatedButton.styleFrom(
+                        backgroundColor: const Color(0xFF00E5FF),
+                        foregroundColor: Colors.black,
+                        padding: const EdgeInsets.symmetric(vertical: 14),
+                        shape: RoundedRectangleBorder(
+                          borderRadius: BorderRadius.circular(12),
+                        ),
+                      ),
+                      onPressed: () => _showSaveDialog(context, m),
+                      child: const Text(
+                        '예, 저장',
+                        style: TextStyle(
+                            fontSize: 16, fontWeight: FontWeight.bold),
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  void _showSaveDialog(BuildContext context, MeasurementModel m) {
+    final savedAt = DateTime.now();
+    final controller = TextEditingController(
+      text: '측정_${savedAt.month}월${savedAt.day}일',
+    );
+
+    showDialog(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        backgroundColor: const Color(0xFF1A1A2E),
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
+        title: const Text('기록 저장', style: TextStyle(color: Colors.white)),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            const Text('기록 이름',
+                style: TextStyle(color: Colors.white54, fontSize: 13)),
+            const SizedBox(height: 8),
+            TextField(
+              controller: controller,
+              style: const TextStyle(color: Colors.white),
+              decoration: InputDecoration(
+                filled: true,
+                fillColor: Colors.white10,
+                border: OutlineInputBorder(
+                  borderRadius: BorderRadius.circular(10),
+                  borderSide: BorderSide.none,
+                ),
+                focusedBorder: OutlineInputBorder(
+                  borderRadius: BorderRadius.circular(10),
+                  borderSide: const BorderSide(color: Color(0xFF00E5FF)),
+                ),
+              ),
+            ),
+            const SizedBox(height: 12),
+            Text(
+              '날짜 ${savedAt.year}.${savedAt.month.toString().padLeft(2, '0')}.${savedAt.day.toString().padLeft(2, '0')}  '
+              '시간 ${savedAt.hour.toString().padLeft(2, '0')}:${savedAt.minute.toString().padLeft(2, '0')}',
+              style: const TextStyle(color: Colors.white38, fontSize: 12),
+            ),
+            const SizedBox(height: 4),
+            Text(
+              '총 ${m.entries.length}건 저장',
+              style: const TextStyle(color: Colors.white38, fontSize: 12),
+            ),
+          ],
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx),
+            child: const Text('취소', style: TextStyle(color: Colors.white54)),
+          ),
+          ElevatedButton(
+            style: ElevatedButton.styleFrom(
+              backgroundColor: const Color(0xFF00E5FF),
+              foregroundColor: Colors.black,
+            ),
+            onPressed: () async {
+              final name = controller.text.trim().isEmpty
+                  ? '측정 기록'
+                  : controller.text.trim();
+              final record = SavedRecord(
+                id: savedAt.millisecondsSinceEpoch.toString(),
+                name: name,
+                savedAt: savedAt,
+                entries: m.entries
+                    .map((e) => {
+                          'time': e.timeString,
+                          'temperature': e.temperature,
+                        })
+                    .toList(),
+              );
+              await RecordStorage.save(record);
+              if (ctx.mounted) Navigator.pop(ctx);
+              if (context.mounted) Navigator.pop(context);
+              m.reset();
+              if (context.mounted) {
+                ScaffoldMessenger.of(context).showSnackBar(
+                  const SnackBar(content: Text('기록이 저장되었습니다.')),
+                );
+              }
+            },
+            child: const Text('저장'),
+          ),
+        ],
+      ),
+    );
+  }
+
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
@@ -166,7 +408,6 @@ class _CameraScreenState extends State<CameraScreen>
     super.dispose();
   }
 
-  // ── UI ───────────────────────────────────────────────────────
   @override
   Widget build(BuildContext context) {
     return Scaffold(
@@ -176,22 +417,15 @@ class _CameraScreenState extends State<CameraScreen>
           value: _roiModel,
           child: Stack(
             children: [
-              // 1) 카메라 프리뷰
               _buildCameraPreview(),
-
-              // 2) ROI 오버레이
               if (_isCameraInitialized)
                 const Positioned.fill(child: RoiOverlay()),
-
-              // 3) 상단 툴바
               Positioned(
                 top: 0,
                 left: 0,
                 right: 0,
                 child: _buildTopBar(),
               ),
-
-              // 4) 하단 결과 + 컨트롤
               Positioned(
                 bottom: 0,
                 left: 0,
@@ -243,7 +477,6 @@ class _CameraScreenState extends State<CameraScreen>
       ),
       child: Row(
         children: [
-          // 앱 타이틀
           const Text(
             'OCR 숫자 인식',
             style: TextStyle(
@@ -254,6 +487,58 @@ class _CameraScreenState extends State<CameraScreen>
             ),
           ),
           const Spacer(),
+
+          // 경과 시간
+          Consumer<MeasurementModel>(
+            builder: (context, m, _) => m.isRecording
+                ? Container(
+                    padding:
+                        const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+                    decoration: BoxDecoration(
+                      color: Colors.red.withOpacity(0.8),
+                      borderRadius: BorderRadius.circular(20),
+                    ),
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        const Icon(Icons.circle, color: Colors.white, size: 8),
+                        const SizedBox(width: 6),
+                        Text(
+                          m.elapsedString,
+                          style: const TextStyle(
+                            color: Colors.white,
+                            fontSize: 14,
+                            fontWeight: FontWeight.bold,
+                            fontFeatures: [FontFeature.tabularFigures()],
+                          ),
+                        ),
+                      ],
+                    ),
+                  )
+                : const SizedBox.shrink(),
+          ),
+
+          const SizedBox(width: 8),
+
+          // 측정 기록 버튼
+          _IconBtn(
+            icon: Icons.history,
+            onTap: () => Navigator.push(
+              context,
+              MaterialPageRoute(builder: (_) => const RecordsScreen()),
+            ),
+            tooltip: '측정 기록',
+          ),
+
+          const SizedBox(width: 8),
+
+          _IconBtn(
+            icon: _isPaused ? Icons.play_arrow : Icons.pause,
+            onTap: _togglePause,
+            tooltip: _isPaused ? '인식 재개' : '인식 일시정지',
+          ),
+
+          const SizedBox(width: 8),
 
           // 카메라 전환
           if (_cameras.length > 1)
@@ -280,22 +565,23 @@ class _CameraScreenState extends State<CameraScreen>
       child: Column(
         mainAxisSize: MainAxisSize.min,
         children: [
-          // OCR 결과 표시
-          Consumer<OcrService>(
-            builder: (context, ocr, _) => ResultDisplay(
-              result: ocr.lastResult,
-              isProcessing: ocr.isProcessing,
-              statusMessage: ocr.statusMessage,
-            ),
+          Consumer2<OcrService, MeasurementModel>(
+            builder: (context, ocr, measurement, _) {
+              WidgetsBinding.instance.addPostFrameCallback((_) {
+                measurement.recordIfNew(ocr.lastResult?.text);
+              });
+              return ResultDisplay(
+                result: ocr.lastResult,
+                isProcessing: ocr.isProcessing,
+                statusMessage: ocr.statusMessage,
+                stableText: measurement.currentTemperature,
+              );
+            },
           ),
-
           const SizedBox(height: 8),
-
-          // 컨트롤 버튼 행
           Row(
             mainAxisAlignment: MainAxisAlignment.spaceEvenly,
             children: [
-              // ROI 편집 토글
               Consumer<RoiModel>(
                 builder: (context, roi, _) => _ControlBtn(
                   icon: roi.isEditing ? Icons.lock_outline : Icons.crop_free,
@@ -304,16 +590,23 @@ class _CameraScreenState extends State<CameraScreen>
                   onTap: roi.toggleEdit,
                 ),
               ),
-
-              // 일시정지 / 재개
-              _ControlBtn(
-                icon: _isPaused ? Icons.play_arrow : Icons.pause,
-                label: _isPaused ? '재개' : '일시정지',
-                isActive: _isPaused,
-                onTap: _togglePause,
+              Consumer<MeasurementModel>(
+                builder: (context, m, _) => _ControlBtn(
+                  icon: m.isRecording
+                      ? Icons.stop_circle_outlined
+                      : Icons.play_circle_outline,
+                  label: m.isRecording ? '측정 종료' : '측정 시작',
+                  isActive: m.isRecording,
+                  onTap: () {
+                    if (m.isRecording) {
+                      m.stop();
+                      _showResultSheet(context, m);
+                    } else {
+                      m.start();
+                    }
+                  },
+                ),
               ),
-
-              // ROI 초기화
               Consumer<RoiModel>(
                 builder: (context, roi, _) => _ControlBtn(
                   icon: Icons.refresh,
@@ -378,8 +671,7 @@ class _ControlBtn extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final color =
-        isActive ? const Color(0xFF00E5FF) : Colors.white60;
+    final color = isActive ? const Color(0xFF00E5FF) : Colors.white60;
 
     return GestureDetector(
       onTap: onTap,

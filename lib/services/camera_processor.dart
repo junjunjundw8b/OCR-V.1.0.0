@@ -1,4 +1,3 @@
-import 'dart:async';
 import 'dart:typed_data';
 import 'package:camera/camera.dart';
 import 'package:flutter/material.dart';
@@ -29,8 +28,7 @@ class CameraProcessor {
 
       for (int y = 0; y < height; y++) {
         for (int x = 0; x < width; x++) {
-          final int uvIndex =
-              uvPixelStride * (x >> 1) + uvRowStride * (y >> 1);
+          final int uvIndex = uvPixelStride * (x >> 1) + uvRowStride * (y >> 1);
 
           final int Y = yBytes[y * yPlane.bytesPerRow + x];
           final int U = uBytes[uvIndex];
